@@ -1,0 +1,20 @@
+{
+  "name": "zort-script",
+  "version": "0.1.0",
+  "description": "ZortScript - A minimal, WASM-first language with first-class TypeScript IntelliSense.",
+  "main": "dist/lsp.js",
+  "bin": {
+    "zort-lsp": "./dist/lsp.js"
+  },
+  "scripts": {
+    "build": "tsc",
+    "watch": "tsc -w",
+    "lsp": "node dist/lsp.js --stdio",
+    "compile": "node dist/compiler.js"
+  },
+  "devDependencies": {
+    "typescript": "^5.4.0",
+    "vscode-languageserver": "^9.0.1",
+    "vscode-languageserver-textdocument": "^1.0.11"
+  }
+}
