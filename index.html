@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="tr">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>🧇 waffles</title>
+<style>html,body{margin:0;height:100%;overflow:hidden}</style>
+<script type="importmap">
+{
+  "imports": {
+    "preact": "https://esm.sh/preact@10.24.3",
+    "preact/hooks": "https://esm.sh/preact@10.24.3/hooks",
+    "@preact/signals": "https://esm.sh/@preact/signals@1.3.0?external=preact",
+    "htm/preact": "https://esm.sh/htm@3.1.1/preact?external=preact"
+  }
+}
+</script>
+</head>
+<body>
+<div id="app"></div>
+<script type="module">
+// @ts-check
+// 🧇 waffles — no-build Preact widget builder. Tek dosya, inline CSS, signals.
+import { render } from "preact";
+import { useEffect, useRef } from "preact/hooks";
+import { signal, computed, effect } from "@preact/signals";
+import { html } from "htm/preact";
+
+/**
+ * Matrix hücresi: ekran yüzdesi + z. [x%, y%, w%, h%, z]
+ * @typedef {[number, number, number, number, number]} Cell
+ * @typedef {Record<string, Cell>} Layout            widgetId -> Cell
+ * @typedef {Record<string, Layout>} Matrix          "1280x720" -> Layout
+ * @typedef {{ id: string, space: string, dock: [number, number] | null }} WidgetMeta
+ * @typedef {"left" | "right" | null} Region
+ */
+
+/* ───────── tokenlar (burayı sen ayarlarsın) ───────── */
+const T = {
+  bg: "#17110c",
+  grid: "rgba(245,185,66,.07)",
+  surface: "#2a1f15",
+  surfaceHi: "#35281b",
+  border: "rgba(245,185,66,.28)",
+  accent: "#f5b942",
+  accentInk: "#1b1206",
+  text: "#f7ead6",
+  dim: "rgba(247,234,214,.6)",
+  radius: "0.875rem",
+  shadow: "0 1.25rem 3rem rgba(0,0,0,.5)",
+  font: "ui-rounded, 'SF Pro Rounded', system-ui, sans-serif",
+  mono: "ui-monospace, 'SF Mono', Menlo, monospace",
+  minWRem: 11,      // widget min genişlik
+  minHRem: 7,       // widget min yükseklik
+  newWRem: 22,      // yeni widget boyutu
+  newHRem: 15,
+  dockOut: 1 / 5,   // widget'ın bu kadarı sağ/sol kenardan taşınca noktalı yaslama alanı çıkar
+  peek: 0.1,        // widget ekrandan taşabilir; en az bu kadarı görünür kalır, buraya inince yan space'e geçer
+  spaceGap: 2,      // space'ler arası mesafe (ekran genişliği katı) — taşan widget komşu space'e sızmasın
+};
+const NO_DRAG = "button,input,textarea,select,a,label,[contenteditable],[data-no-drag]";
+const STORE = "waffles:v1";
+
+/* ───────── state ───────── */
+const rem = () => parseFloat(getComputedStyle(document.documentElement).fontSize) || 16;
+const clamp = (/** @type {number} */ v, /** @type {number} */ lo, /** @type {number} */ hi) =>
+  Math.min(Math.max(v, lo), hi);
+const r1 = (/** @type {number} */ n) => Math.round(n * 10) / 10;
+
+/** @type {any} */
+let saved = {};
+try { saved = JSON.parse(localStorage.getItem(STORE) || "{}") || {}; } catch {}
+
+const screen = signal({ w: innerWidth, h: innerHeight });
+const screenKey = computed(() => `${screen.value.w}x${screen.value.h}`);
+/** Sadece elle dokunulan ekran boyutları burada tutulur; diğerleri baseKey'den türetilir. */
+const matrix = signal(/** @type {Matrix} */ (saved.matrix || {}));
+const baseKey = signal(/** @type {string} */ (saved.baseKey || screenKey.peek()));
+const widgets = signal(/** @type {WidgetMeta[]} */ (saved.widgets || []));
+const spaces = signal(/** @type {string[]} */ (saved.spaces?.length ? saved.spaces : ["s1"]));
+const active = signal(0);
+/** ResizeObserver'dan gelen gerçek kutu boyutu (px) — programatik container query */
+const boxes = signal(/** @type {Record<string, {w:number,h:number}>} */ ({}));
+const drag = signal(/** @type {{ id: string, region: Region } | null} */ (null));
+
+/** O anki ekranın layout'u */
+const layout = computed(
+  () => matrix.value[screenKey.value] || matrix.value[baseKey.value] || /** @type {Layout} */ ({}),
+);
+
+let seq = Math.max(0, ...widgets.peek().map((w) => +w.id.slice(1) || 0));
+let spaceSeq = Math.max(1, ...spaces.peek().map((s) => +s.slice(1) || 0));
+
+addEventListener("resize", () => (screen.value = { w: innerWidth, h: innerHeight }));
+effect(() => {
+  const data = { matrix: matrix.value, baseKey: baseKey.value, widgets: widgets.value, spaces: spaces.value };
+  try { localStorage.setItem(STORE, JSON.stringify(data)); } catch {}
+});
+
+/* ───────── matrix işlemleri ───────── */
+/** O anki ekranın layout'unu değiştirir (gerekirse baseKey'den kopyalar). @param {(l: Layout) => void} fn */
+function mutate(fn) {
+  const k = screenKey.peek();
+  const m = { ...matrix.peek() };
+  /** @type {Layout} */
+  const cur = structuredClone(m[k] || m[baseKey.peek()] || {});
+  fn(cur);
+  m[k] = cur;
+  matrix.value = m;
+  baseKey.value = k;
+}
+const topZ = () => Math.max(0, ...Object.values(layout.peek()).map((c) => c[4]));
+/** @param {string} id */
+function raise(id) {
+  const c = layout.peek()[id];
+  if (!c || c[4] === topZ()) return;
+  const z = topZ() + 1;
+  mutate((l) => { if (l[id]) l[id][4] = z; });
+}
+/** @param {string} id @param {Partial<WidgetMeta>} patch */
+function patchWidget(id, patch) {
+  widgets.value = widgets.peek().map((w) => (w.id === id ? { ...w, ...patch } : w));
+}
+
+function addWidget() {
+  const s = screen.peek(), r = rem();
+  const id = "w" + ++seq;
+  const w = clamp((T.newWRem * r) / s.w * 100, 5, 92);
+  const h = clamp((T.newHRem * r) / s.h * 100, 5, 80);
+  const n = widgets.peek().filter((x) => x.space === spaces.peek()[active.peek()]).length;
+  const off = (n % 6) * 2.5;
+  /** @type {Cell} */
+  const cell = [clamp((100 - w) / 2 + off, 0, 100 - w), clamp((100 - h) / 2 + off, 0, 100 - h), w, h, topZ() + 1];
+  const m = { ...matrix.peek() };
+  for (const k of Object.keys(m)) m[k] = { ...m[k], [id]: /** @type {Cell} */ ([...cell]) };
+  matrix.value = m;
+  mutate((l) => { l[id] = cell; });
+  widgets.value = [...widgets.peek(), { id, space: spaces.peek()[active.peek()] || "s1", dock: null }];
+}
+/** @param {string} id */
+function removeWidget(id) {
+  widgets.value = widgets.peek().filter((w) => w.id !== id);
+  /** @type {Matrix} */
+  const m = {};
+  for (const [k, l] of Object.entries(matrix.peek())) { const { [id]: _, ...rest } = l; m[k] = rest; }
+  matrix.value = m;
+}
+/** Space'ler elle yönetilir: widget taşımak space açmaz. */
+function addSpace() {
+  spaces.value = [...spaces.peek(), "s" + ++spaceSeq];
+  active.value = spaces.peek().length - 1;
+}
+/** Aktif space boşsa siler (son space silinmez). */
+function removeSpace() {
+  const sp = spaces.peek(), cur = sp[active.peek()];
+  if (sp.length < 2 || widgets.peek().some((w) => w.space === cur)) return;
+  spaces.value = sp.filter((x) => x !== cur);
+  active.value = clamp(active.peek(), 0, spaces.peek().length - 1);
+}
+/** Sürüklenen widget'ı var olan yan space'e taşır. @param {string} id @param {number} dir @returns {boolean} */
+function shiftSpace(id, dir) {
+  const sp = spaces.peek(), i = active.peek() + dir;
+  const target = sp[i];
+  if (!target) return false;
+  patchWidget(id, { space: target });
+  active.value = i;
+  raise(id);
+  return true;
+}
+
+/* ───────── drag (Tauri drag-region gibi: interaktif olmayan her yer tutamaç) ───────── */
+/** @param {PointerEvent} e @param {string} id */
+function startDrag(e, id) {
+  if (e.button !== 0) return;
+  raise(id);
+  if (/** @type {Element} */ (e.target).closest(NO_DRAG)) return;
+  e.preventDefault();
+  const c0 = layout.peek()[id];
+  if (!c0) return;
+  // imleç pencerenin/iframe'in dışına çıksa da sürükleme devam etsin
+  try { /** @type {Element} */ (e.currentTarget).setPointerCapture(e.pointerId); } catch {}
+  let s = screen.peek();
+  let ox = e.clientX - (c0[0] * s.w) / 100;
+  let oy = e.clientY - (c0[1] * s.h) / 100;
+  let moved = false, armed = true;
+  /** @type {Region} */
+  let region = null;
+
+  /** @param {PointerEvent} ev */
+  const move = (ev) => {
+    s = screen.peek();
+    if (!moved) {
+      if (Math.hypot(ev.clientX - e.clientX, ev.clientY - e.clientY) < 4) return;
+      moved = true;
+      const meta = widgets.peek().find((w) => w.id === id);
+      if (meta?.dock) {
+        // dock'tan koparınca eski boyutuna dön, imlecin altında kalsın
+        const [pw, ph] = meta.dock;
+        mutate((l) => { const c = l[id]; if (c) { c[2] = pw; c[3] = ph; } });
+        ox = (pw * s.w) / 200;
+        oy = Math.min(oy, 1.5 * rem());
+        patchWidget(id, { dock: null });
+      }
+    }
+    // pic-in-pic: widget ekrandan taşabilir, en az T.peek kadarı görünür kalır
+    let dir = 0, vis = 1;
+    /** @type {Region} */
+    let side = null;
+    mutate((l) => {
+      const c = l[id];
+      if (!c) return;
+      const hide = 1 - T.peek;
+      const loX = -hide * c[2], hiX = 100 - T.peek * c[2];
+      const rawX = ((ev.clientX - ox) / s.w) * 100;
+      dir = rawX <= loX ? -1 : rawX >= hiX ? 1 : 0;
+      c[0] = clamp(rawX, loX, hiX);
+      c[1] = clamp(((ev.clientY - oy) / s.h) * 100, -hide * c[3], 100 - T.peek * c[3]);
+      vis = (Math.min(c[0] + c[2], 100) - Math.max(c[0], 0)) / c[2];
+      side = c[0] < 0 ? "left" : c[0] + c[2] > 100 ? "right" : null;
+    });
+    // sadece onda biri görünür kaldıysa o yöndeki space'e atla (space varsa)
+    if (!dir) armed = true;
+    else if (armed && shiftSpace(id, dir)) armed = false;
+    // widget'ın T.dockOut kadarı sağdan/soldan taştıysa noktalı yaslama alanı çıkar
+    region = 1 - vis < T.dockOut - 1e-6 ? null : side;
+    drag.value = { id, region };
+  };
+  const up = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", up);
+    removeEventListener("pointercancel", up);
+    if (moved && region) {
+      const c = layout.peek()[id];
+      if (c) {
+        patchWidget(id, { dock: [c[2], c[3]] });
+        const x = region === "left" ? 0 : 50;
+        mutate((l) => { l[id] = [x, 0, 50, 100, topZ() + 1]; });
+      }
+    }
+    drag.value = null;
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", up);
+  addEventListener("pointercancel", up);
+}
+
+/* ───────── resize ───────── */
+/** @param {PointerEvent} e @param {string} id @param {string} dir */
+function startResize(e, id, dir) {
+  if (e.button !== 0) return;
+  e.stopPropagation();
+  e.preventDefault();
+  raise(id);
+  const c0 = layout.peek()[id];
+  if (!c0) return;
+  const [x0, y0, w0, h0] = c0;
+  patchWidget(id, { dock: null });
+  /** @param {PointerEvent} ev */
+  const move = (ev) => {
+    const s = screen.peek(), r = rem();
+    const minW = ((T.minWRem * r) / s.w) * 100, minH = ((T.minHRem * r) / s.h) * 100;
+    const dx = ((ev.clientX - e.clientX) / s.w) * 100, dy = ((ev.clientY - e.clientY) / s.h) * 100;
+    let x = x0, y = y0, w = w0, h = h0;
+    if (dir.includes("e")) w = clamp(w0 + dx, minW, 100 - x0);
+    if (dir.includes("s")) h = clamp(h0 + dy, minH, 100 - y0);
+    if (dir.includes("w")) { x = clamp(x0 + dx, Math.min(0, x0), Math.max(0, x0 + w0 - minW)); w = x0 + w0 - x; }
+    if (dir.includes("n")) { y = clamp(y0 + dy, Math.min(0, y0), Math.max(0, y0 + h0 - minH)); h = y0 + h0 - y; }
+    mutate((l) => { const c = l[id]; if (c) { c[0] = x; c[1] = y; c[2] = w; c[3] = h; } });
+  };
+  const up = () => {
+    removeEventListener("pointermove", move);
+    removeEventListener("pointerup", up);
+    removeEventListener("pointercancel", up);
+  };
+  addEventListener("pointermove", move);
+  addEventListener("pointerup", up);
+  addEventListener("pointercancel", up);
+}
+
+/* ───────── görünüm ───────── */
+const H = 10; // tutamaç kalınlığı px
+/** @type {Record<string, Record<string, string | number>>} */
+const HANDLES = {
+  n: { top: -H / 2, left: H, right: H, height: H, cursor: "ns-resize" },
+  s: { bottom: -H / 2, left: H, right: H, height: H, cursor: "ns-resize" },
+  e: { right: -H / 2, top: H, bottom: H, width: H, cursor: "ew-resize" },
+  w: { left: -H / 2, top: H, bottom: H, width: H, cursor: "ew-resize" },
+  nw: { top: -H / 2, left: -H / 2, width: H * 1.6, height: H * 1.6, cursor: "nwse-resize" },
+  ne: { top: -H / 2, right: -H / 2, width: H * 1.6, height: H * 1.6, cursor: "nesw-resize" },
+  sw: { bottom: -H / 2, left: -H / 2, width: H * 1.6, height: H * 1.6, cursor: "nesw-resize" },
+  se: { bottom: -H / 2, right: -H / 2, width: H * 1.6, height: H * 1.6, cursor: "nwse-resize" },
+};
+const btn = {
+  font: "inherit", border: 0, borderRadius: "999px", cursor: "pointer",
+  background: T.accent, color: T.accentInk, fontWeight: 700,
+};
+
+/** @param {{ meta: WidgetMeta }} props */
+function Widget({ meta }) {
+  const ref = useRef(/** @type {HTMLDivElement | null} */ (null));
+  const pings = useRef(signal(0)).current;
+  const { id } = meta;
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const ro = new ResizeObserver(() => {
+      boxes.value = { ...boxes.peek(), [id]: { w: el.offsetWidth, h: el.offsetHeight } };
+    });
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
+
+  const c = layout.value[id];
+  if (!c) return null;
+  const s = screen.value, r = rem();
+  const [x, y, w, h, z] = c;
+  const box = boxes.value[id] || { w: (w * s.w) / 100, h: (h * s.h) / 100 };
+  const dragging = drag.value?.id === id;
+  const spaceIdx = dragging ? active.value : Math.max(0, spaces.value.indexOf(meta.space));
+  // container boyutundan programatik hesap: yazı ölçeği + kompakt mod
+  const fs = clamp(box.w / (24 * r), 0.72, 1.05);
+  const compact = box.w < 14 * r || box.h < 10 * r;
+
+  return html`
+    <div
+      ref=${ref}
+      data-widget=${id}
+      role="dialog"
+      aria-label=${"Widget " + id.slice(1)}
+      onPointerDown=${(/** @type {PointerEvent} */ e) => startDrag(e, id)}
+      style=${{
+        position: "absolute", left: (x * s.w) / 100, top: (y * s.h) / 100,
+        width: (w * s.w) / 100, height: (h * s.h) / 100,
+        zIndex: dragging ? 100000 : z,
+        transform: `translateX(${(spaceIdx - active.value) * s.w * T.spaceGap}px)`,
+        transition: dragging ? "none" : "transform .35s cubic-bezier(.2,.8,.2,1)",
+        containerType: "size", containerName: "waffle",
+        boxSizing: "border-box", fontSize: fs + "rem",
+        background: dragging ? T.surfaceHi : T.surface, color: T.text,
+        border: `1px solid ${dragging ? T.accent : T.border}`,
+        borderRadius: meta.dock ? 0 : T.radius, boxShadow: T.shadow,
+        cursor: dragging ? "grabbing" : "grab", userSelect: "none", touchAction: "none",
+      }}
+    >
+      <div style=${{
+        height: "100%", boxSizing: "border-box", display: "flex", flexDirection: "column", gap: "0.5em",
+        padding: "0.75em 0.875em", overflow: "hidden", borderRadius: "inherit",
+      }}>
+      <div style=${{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: "0.5em" }}>
+        <strong style=${{ fontSize: "1.05em", whiteSpace: "nowrap" }}>🧇 #${id.slice(1)}</strong>
+        <button
+          aria-label="Kapat"
+          onClick=${() => removeWidget(id)}
+          style=${{ ...btn, background: "transparent", color: T.dim, width: "1.75em", height: "1.75em", fontSize: "1em" }}
+        >✕</button>
+      </div>
+      <pre data-readout style=${{ margin: 0, font: `0.8em/1.5 ${T.mono}`, color: T.dim, whiteSpace: "pre-wrap", flex: 1, overflow: "hidden" }}
+>${[
+        `ekran  ${s.w}×${s.h}`,
+        `kutu   ${box.w}×${box.h}`,
+        `matrix [x ${r1(x)}, y ${r1(y)}, w ${r1(w)}, h ${r1(h)}, z ${z}]`,
+        `space  ${spaceIdx + 1}${meta.dock ? "  · dock" : ""}`,
+      ].join("\n")}</pre>
+      ${!compact && html`
+        <div style=${{ display: "flex", gap: "0.5em" }}>
+          <input
+            placeholder="not…"
+            aria-label="Not"
+            style=${{
+              flex: 1, minWidth: 0, font: "inherit", fontSize: "0.85em", padding: "0.4em 0.7em",
+              background: "rgba(0,0,0,.25)", color: T.text, border: `1px solid ${T.border}`, borderRadius: "999px", outline: "none",
+            }}
+          />
+          <button onClick=${() => pings.value++} style=${{ ...btn, padding: "0.4em 0.9em", fontSize: "0.85em" }}>
+            ping ${pings.value}
+          </button>
+        </div>`}
+      </div>
+      ${Object.entries(HANDLES).map(([dir, st]) => html`
+        <div
+          key=${dir}
+          data-resize=${dir}
+          onPointerDown=${(/** @type {PointerEvent} */ e) => startResize(e, id, dir)}
+          style=${{ position: "absolute", touchAction: "none", ...st }}
+        ></div>`)}
+    </div>`;
+}
+
+/** Sürüklerken çıkan dock bölgesi */
+function RegionProxy() {
+  const d = drag.value;
+  if (!d?.region) return null;
+  return html`
+    <div
+      data-region=${d.region}
+      style=${{
+        position: "absolute", top: 8, bottom: 8, zIndex: 99999, pointerEvents: "none",
+        left: d.region === "left" ? 8 : "calc(50% + 4px)", width: "calc(50% - 12px)",
+        border: `2px dashed ${T.accent}`, borderRadius: T.radius,
+        background: "rgba(245,185,66,.14)", display: "grid", placeItems: "center",
+        color: T.accent, font: `600 1rem ${T.font}`, textAlign: "center",
+      }}
+    >
+      <span>${d.region === "left" ? "⇤ sola yasla" : "sağa yasla ⇥"}</span>
+    </div>`;
+}
+
+/** Proxy harita: space'ler + widget'lar + seçili bölge */
+function MiniMap() {
+  const s = screen.value, l = layout.value, d = drag.value;
+  const mw = 4.5 * rem(), mh = (mw * s.h) / s.w;
+  return html`
+    <div style=${{
+      position: "absolute", right: "1rem", bottom: "1rem", zIndex: 100001, display: "flex", gap: "0.375rem",
+      padding: "0.375rem", background: "rgba(0,0,0,.45)", border: `1px solid ${T.border}`, borderRadius: "0.625rem",
+    }}>
+      ${spaces.value.map((sp, i) => html`
+        <button
+          key=${sp}
+          aria-label=${"Harita " + (i + 1)}
+          aria-current=${i === active.value}
+          onClick=${() => (active.value = i)}
+          style=${{
+            position: "relative", width: mw, height: clamp(mh, 24, 6 * rem()), padding: 0, cursor: "pointer", overflow: "hidden",
+            background: i === active.value ? "rgba(245,185,66,.12)" : "transparent",
+            border: `1px solid ${i === active.value ? T.accent : T.border}`, borderRadius: "0.3rem",
+          }}
+        >
+          ${i === active.value && d?.region && html`
+            <span style=${{ position: "absolute", top: 0, bottom: 0, width: "50%", left: d.region === "left" ? 0 : "50%", background: "rgba(245,185,66,.35)" }}></span>`}
+          ${widgets.value.filter((w) => (d?.id === w.id ? i === active.value : w.space === sp)).map((w) => {
+            const c = l[w.id];
+            return c && html`<span key=${w.id} style=${{
+              position: "absolute", left: c[0] + "%", top: c[1] + "%", width: c[2] + "%", height: c[3] + "%", zIndex: c[4],
+              boxSizing: "border-box", background: d?.id === w.id ? T.accent : T.surfaceHi, border: `1px solid ${T.accent}`, borderRadius: 2,
+            }}></span>`;
+          })}
+        </button>`)}
+    </div>`;
+}
+
+/** Üstteki noktalar: her space bir nokta, seçili olan büyük. + ile elle space eklenir. */
+function SpaceDots() {
+  const here = spaces.value[active.value];
+  const canRemove = spaces.value.length > 1 && !widgets.value.some((w) => w.space === here);
+  const hit = { ...btn, background: "transparent", width: "1.5rem", height: "1.5rem", padding: 0, display: "grid", placeItems: "center" };
+  const mini = { ...hit, color: T.accent, fontSize: "1rem", lineHeight: 1, border: `1px solid ${T.border}` };
+  return html`
+    <div data-dots style=${{
+      position: "absolute", top: "0.75rem", left: "50%", transform: "translateX(-50%)", zIndex: 100001,
+      display: "flex", alignItems: "center", gap: "0.125rem", padding: "0.25rem 0.5rem",
+      background: "rgba(0,0,0,.45)", border: `1px solid ${T.border}`, borderRadius: "999px",
+    }}>
+      ${spaces.value.map((sp, i) => {
+        const on = i === active.value;
+        return html`
+          <button key=${sp} aria-label=${"Space " + (i + 1)} aria-current=${on} onClick=${() => (active.value = i)} style=${hit}>
+            <span style=${{
+              width: on ? "0.875rem" : "0.4375rem", height: on ? "0.875rem" : "0.4375rem", borderRadius: "999px",
+              background: on ? T.accent : T.dim, transition: "all .2s",
+            }}></span>
+          </button>`;
+      })}
+      <button aria-label="Space ekle" onClick=${addSpace} style=${{ ...mini, marginLeft: "0.375rem" }}>+</button>
+      <button aria-label="Boş space'i sil" disabled=${!canRemove} onClick=${removeSpace}
+        style=${{ ...mini, marginLeft: "0.25rem", opacity: canRemove ? 1 : 0.35, cursor: canRemove ? "pointer" : "default" }}>−</button>
+    </div>`;
+}
+
+function App() {
+  const s = screen.value;
+  const here = spaces.value[active.value];
+  const empty = !widgets.value.some((w) => w.space === here);
+  return html`
+    <div style=${{
+      position: "fixed", inset: 0, overflow: "hidden", background: T.bg, color: T.text, fontFamily: T.font,
+      backgroundImage: `linear-gradient(${T.grid} 1px, transparent 1px), linear-gradient(90deg, ${T.grid} 1px, transparent 1px)`,
+      backgroundSize: "2.5rem 2.5rem",
+    }}>
+      <div data-hud style=${{ position: "absolute", top: "1rem", left: "1rem", font: `0.8rem ${T.mono}`, color: T.dim }}>
+        <strong style=${{ color: T.accent, font: `700 1rem ${T.font}` }}>🧇 waffles</strong>
+        ${"  "}ekran ${s.w}×${s.h} · space ${active.value + 1}/${spaces.value.length} · ${widgets.value.length} widget
+      </div>
+      ${empty && html`
+        <p style=${{ position: "absolute", inset: 0, margin: 0, display: "grid", placeItems: "center", color: T.dim, pointerEvents: "none" }}>
+          Alttaki butona bas, bir waffle düşsün 🧇
+        </p>`}
+      ${widgets.value.map((w) => html`<${Widget} key=${w.id} meta=${w} />`)}
+      <${SpaceDots} />
+      <${RegionProxy} />
+      <${MiniMap} />
+      <button
+        onClick=${addWidget}
+        style=${{
+          ...btn, position: "absolute", bottom: "1rem", left: "50%", transform: "translateX(-50%)", zIndex: 100001,
+          padding: "0.75rem 1.5rem", fontSize: "1rem", boxShadow: T.shadow,
+        }}
+      >🧇 Widget ekle</button>
+    </div>`;
+}
+
+render(html`<${App} />`, /** @type {HTMLElement} */ (document.getElementById("app")));
+</script>
+</body>
+</html>
